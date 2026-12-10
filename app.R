@@ -51,7 +51,7 @@ ui <- page_navbar(
         }
 
         .app-note {
-          color: #6c757d;
+          color: #59626a;
           margin-bottom: 0;
         }
 
@@ -525,10 +525,10 @@ server <- function(input, output, session) {
       HTML(paste0(
         "<div class='app-callout-text' style='color: #c0392b;'>",
         "<strong>SPURIOUS ASSOCIATION</strong><br><br>",
-        "Looking at the initial analysis on the left, coffee appears highly dangerous with a <strong>Crude OR of ", round(res$crude$or, 2), "</strong>. ",
-        "This spurious Odds Ratio between coffee and heart disease appears because smoking status is not considered or adjusted for in the analysis.<br><br>",
-        "Because coffee drinkers are disproportionately high in the smoker group, the increased risk driven by smoking appears to come from coffee drinking. ",
-        "One way to adjust for smoking status is to stratify the data by smoking groups and check whether the association still holds.",
+        "Looking at the initial analysis in the middle, heavy coffee drinking appears to be associated with a higher heart disease risk (<strong>Crude OR = ", round(res$crude$or, 2), "</strong>). ",
+        "This spurious Odds Ratio appears because smoking status is not considered or adjusted for in the analysis.<br><br>",
+        "Because coffee drinkers are disproportionately high in the smoker group (smokers are much more likely to be heavy coffee drinkers), the increased heart disease risk driven by smoking appears to come from coffee drinking, creating a non-causal association between them. ",
+        "One way to adjust for smoking status is to stratify the data by smoking groups to separate the effect within each smoking group and check whether the association still holds.",
         "</div>"
       ))
     }
@@ -599,32 +599,50 @@ server <- function(input, output, session) {
   # TAB 1 - SUB-TAB 2: OVERADJUSTMENT
   # ==========================================
   overadj_sim <- reactive({
-    req(!is.null(input$adjustToggle))
     set.seed(404)
     n <- 5000
-    # Simulated standardized BMI -> Blood Pressure (mediator) -> ESRD risk score
-    bmi <- rnorm(n, 0, 1)
-    bp <- 0.55 * bmi + rnorm(n, 0, 0.85)
-    # Direct effect of BMI + indirect effect via BP
-    esrd_liability <- 0.45 * bmi + 0.50 * bp + rnorm(n, 0, 1)
-    esrd <- rbinom(n, 1, plogis(-2.0 + esrd_liability))
+    # Realistic BMI (kg/m^2) -> standardized BP (mediator) -> ESRD
+    bmi <- pmax(15, rnorm(n, mean = 26, sd = 4.5))
+    bp_sd <- 0.12 * (bmi - 26) + rnorm(n, mean = 0, sd = 0.85)
+    esrd_liability <- 0.08 * (bmi - 26) + 0.50 * bp_sd + rnorm(n, mean = 0, sd = 1)
+    esrd <- rbinom(n, 1, plogis(-2.2 + esrd_liability))
     
-    # Compare model with BMI alone vs BMI adjusted for BP
+    # Models
     m_total <- glm(esrd ~ bmi, family = binomial())
-    m_adj <- glm(esrd ~ bmi + bp, family = binomial())
+    m_adj <- glm(esrd ~ bmi + bp_sd, family = binomial())
+    m_bp <- lm(bp_sd ~ bmi)
     
-    or_total <- round(exp(coef(m_total)[["bmi"]]), 2)
-    or_adj <- round(exp(coef(m_adj)[["bmi"]]), 2)
+    b_total <- coef(m_total)[["bmi"]]
+    b_adj <- coef(m_adj)[["bmi"]]
+    b_bp <- coef(m_adj)[["bp_sd"]]
+    slope_bp <- coef(m_bp)[["bmi"]]
     
-    list(or_total = or_total, or_adj = or_adj)
+    or_total <- round(exp(b_total), 2)
+    or_adj <- round(exp(b_adj), 2)
+    or_bp <- round(exp(b_bp), 2)
+    
+    # Indirect effect via BP: (BMI -> BP slope) * (BP -> ESRD log-odds)
+    indirect_log_or <- slope_bp * b_bp
+    or_indirect <- round(exp(indirect_log_or), 2)
+    
+    list(
+      or_total = or_total,
+      or_adj = or_adj,
+      or_bp = or_bp,
+      or_indirect = or_indirect,
+      b_total = round(b_total, 3),
+      b_adj = round(b_adj, 3),
+      indirect_log_or = round(indirect_log_or, 3),
+      slope_bp = round(slope_bp, 2),
+      mean_bp_low = round(mean(bp_sd[bmi < 25]), 2),
+      mean_bp_high = round(mean(bp_sd[bmi >= 25]), 2)
+    )
   })
-  
   output$diagramUI <- renderUI({
     req(!is.null(input$adjustToggle))
     is_adj <- isTRUE(input$adjustToggle)
     
     path_class <- ifelse(is_adj, "sim-line blocked-path", "sim-line")
-    arrow_class <- ifelse(is_adj, "blocked-arrow", "sim-arrow")
     indirect_label_color <- ifelse(is_adj, "#95a5a6", "#c0392b")
     
     HTML(paste0('
@@ -661,7 +679,6 @@ server <- function(input, output, session) {
       </div>
     '))
   })
-  
   output$statsUI <- renderUI({
     req(!is.null(input$adjustToggle))
     is_adj <- isTRUE(input$adjustToggle)
@@ -678,9 +695,16 @@ server <- function(input, output, session) {
               <span class="stat-value" style="color: ', state_color, ';">', state_text, '</span>
           </div>
           <div class="stat-box">
-              BMI Odds Ratio (per 1 SD):
+              BMI Odds Ratio (per +1 kg/m&sup2;):
               <span class="stat-value" style="color: #2980b9;">', or_value, '</span>
           </div>
+      </div>
+      <div class="bg-light p-3 rounded border mt-2" style="font-size: var(--app-font-sm);">
+          <strong>How the Math Breaks Down:</strong><br>
+          1. <strong>BMI &#8594; BP:</strong> Each +1 kg/m&sup2; shifts BP by <strong>', sim$slope_bp, ' SD</strong> (mean BP: <strong>', sim$mean_bp_low, ' SD</strong> for BMI &lt; 25 vs. <strong>', sim$mean_bp_high, ' SD</strong> for BMI &ge; 25).<br>
+          2. <strong>BP &#8594; ESRD:</strong> Holding BMI fixed, +1 SD BP gives an Odds Ratio of <strong>', sim$or_bp, '</strong> for ESRD.<br>
+          3. <strong>Indirect path (via BP):</strong> ', sim$slope_bp, ' &times; log(', sim$or_bp, ') = <strong>', sim$indirect_log_or, '</strong> log-odds (indirect OR &approx; <strong>', sim$or_indirect, '</strong>).<br>
+          4. <strong>Why adjusting lowers the BMI OR:</strong> Total log-odds (<strong>', sim$b_total, '</strong>, OR = <strong>', sim$or_total, '</strong>) includes both the direct BMI path and the BP path. Conditioning on BP blocks the BP path, leaving mainly the direct effect (log-odds = <strong>', sim$b_adj, '</strong>, OR = <strong>', sim$or_adj, '</strong>).
       </div>
     '))
   })
